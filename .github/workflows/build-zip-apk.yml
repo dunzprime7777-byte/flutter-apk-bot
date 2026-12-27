@@ -1,0 +1,368 @@
+name: Build Flutter APK from ZIP
+
+on:
+  workflow_dispatch:
+    inputs:
+      chat_id:
+        description: 'Telegram Chat ID'
+        required: true
+        type: string
+      file_id:
+        description: 'Telegram ZIP file_id'
+        required: true
+        type: string
+      project_name:
+        description: 'Nama file ZIP'
+        required: false
+        default: 'flutter_app.zip'
+        type: string
+      message_id:
+        description: 'Telegram Status Message ID'
+        required: false
+        default: ''
+        type: string
+      build_mode:
+        description: 'Mode build (arm64 / universal / debug)'
+        required: false
+        default: 'arm64'
+        type: string
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+      CHAT_ID: ${{ inputs.chat_id }}
+      FILE_ID: ${{ inputs.file_id }}
+      PROJECT_NAME: ${{ inputs.project_name }}
+      MESSAGE_ID: ${{ inputs.message_id }}
+      BUILD_MODE: ${{ inputs.build_mode }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+    steps:
+      - name: Init Animator & Timer
+        id: init
+        run: |
+          START_TS=$(date +%s)
+          echo "start_ts=${START_TS}" >> "$GITHUB_OUTPUT"
+          echo "${START_TS}" > /tmp/start_ts
+          echo "10|1|Inisialisasi cloud runner..." > /tmp/ui_state
+          touch /tmp/build.log
+
+          cat << 'EOF' > /tmp/tg_ui.py
+          import html, json, os, sys, time, urllib.request
+
+          TOKEN = os.environ["BOT_TOKEN"]
+          CHAT_ID = os.environ["CHAT_ID"]
+          MSG_ID = os.environ.get("MESSAGE_ID", "").strip()
+          PROJECT = html.escape(os.environ.get("PROJECT_NAME", "flutter_app.zip"))
+          MODE = os.environ.get("BUILD_MODE", "arm64")
+          RUN_URL = os.environ.get("RUN_URL", "")
+          API = f"https://api.telegram.org/bot{TOKEN}"
+
+          SPINNERS = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+          MODE_LABEL = {
+              "arm64": "Release • ARM64 (Ringan)",
+              "universal": "Release • Universal (Semua HP)",
+              "debug": "Debug • Universal (Testing)",
+          }.get(MODE, MODE)
+
+          def api_post(method, payload):
+              data = json.dumps(payload).encode("utf-8")
+              req = urllib.request.Request(
+                  f"{API}/{method}",
+                  data=data,
+                  headers={"Content-Type": "application/json"},
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=15) as resp:
+                      return json.loads(resp.read().decode("utf-8"))
+              except Exception as e:
+                  print("TG API warn:", e, file=sys.stderr)
+                  return {}
+
+          def get_elapsed():
+              try:
+                  st = int(open("/tmp/start_ts").read().strip())
+              except Exception:
+                  st = int(time.time())
+              s = max(0, int(time.time()) - st)
+              return f"{s // 60:02d}:{s % 60:02d}"
+
+          def make_bar(pct, frame):
+              total = 12
+              filled = max(0, min(total, round(pct / 100 * total)))
+              bar = []
+              pulse_pos = frame % max(1, filled) if filled > 0 else -1
+              for i in range(total):
+                  if i < filled:
+                      bar.append("▓" if i == pulse_pos else "█")
+                  else:
+                      bar.append("░")
+              return "".join(bar)
+
+          def get_last_log():
+              try:
+                  with open("/tmp/build.log", "r", errors="ignore") as f:
+                      lines = [ln.strip() for ln in f.readlines() if ln.strip()]
+                  return lines[-1][-90:] if lines else ""
+              except Exception:
+                  return ""
+
+          def render_card(pct, step_num, status_text, frame=0, extra="", done=False):
+              steps = [
+                  ("Download & ekstrak ZIP", 1),
+                  ("Siapkan Java 17 & Flutter SDK", 2),
+                  ("Resolve dependencies", 3),
+                  ("Compile APK Android", 4),
+                  ("Upload & kirim ke Telegram", 5),
+              ]
+              spin = "✨" if done else SPINNERS[frame % len(SPINNERS)]
+              elapsed = get_elapsed()
+              lines = []
+              for label, n in steps:
+                  if n < step_num or done:
+                      icon = "✅"
+                  elif n == step_num:
+                      icon = spin
+                  else:
+                      icon = "▫️"
+                  lines.append(f"{icon} {label}")
+
+              bar = make_bar(pct, frame)
+              text = (
+                  f"{spin} <b>FLUTTER CLOUD BUILDER</b>\n"
+                  f"━━━━━━━━━━━━━━━━━━\n"
+                  f"📦 <b>Project:</b> <code>{PROJECT}</code>\n"
+                  f"⚙️ <b>Mode:</b> {html.escape(MODE_LABEL)}\n"
+                  f"⏱ <b>Elapsed:</b> <code>{elapsed}</code>\n\n"
+                  f"<code>[{bar}] {pct}%</code>\n"
+                  f"<b>Status:</b> {html.escape(status_text)}\n\n"
+                  + "\n".join(lines)
+              )
+              if not done:
+                  last = get_last_log()
+                  if last:
+                      text += f"\n\n<code>&gt; {html.escape(last)}</code>"
+              if extra:
+                  text += f"\n\n{extra}"
+              return text
+
+          def send_or_edit(text, kb=None, effect=None):
+              msg_id = MSG_ID
+              if os.path.exists("/tmp/active_msg_id"):
+                  saved = open("/tmp/active_msg_id").read().strip()
+                  if saved:
+                      msg_id = saved
+              payload = {
+                  "chat_id": CHAT_ID,
+                  "text": text,
+                  "parse_mode": "HTML",
+                  "disable_web_page_preview": True,
+              }
+              if kb:
+                  payload["reply_markup"] = kb
+              if msg_id:
+                  payload["message_id"] = int(msg_id)
+                  res = api_post("editMessageText", payload)
+                  if not res.get("ok"):
+                      err = str(res)
+                      if "message is not modified" in err.lower():
+                          return
+                      payload.pop("message_id", None)
+                      if effect:
+                          payload["message_effect_id"] = effect
+                      r2 = api_post("sendMessage", payload)
+                      new_id = r2.get("result", {}).get("message_id")
+                      if new_id:
+                          open("/tmp/active_msg_id", "w").write(str(new_id))
+              else:
+                  if effect:
+                      payload["message_effect_id"] = effect
+                  r2 = api_post("sendMessage", payload)
+                  new_id = r2.get("result", {}).get("message_id")
+                  if new_id:
+                      open("/tmp/active_msg_id", "w").write(str(new_id))
+
+          kb = {"inline_keyboard": [[{"text": "📋 Lihat Log Build", "url": RUN_URL}]]} if RUN_URL else None
+          cmd = sys.argv[1]
+
+          if cmd == "daemon":
+              frame = 0
+              while not os.path.exists("/tmp/ui_stop"):
+                  try:
+                      raw = open("/tmp/ui_state").read().strip()
+                      pct_s, step_s, st = raw.split("|", 2)
+                      send_or_edit(render_card(int(pct_s), int(step_s), st, frame=frame), kb=kb)
+                      frame += 1
+                  except Exception:
+                      pass
+                  time.sleep(4)
+          elif cmd == "set":
+              pct = int(sys.argv[2])
+              step_num = int(sys.argv[3])
+              st = sys.argv[4]
+              extra = sys.argv[5] if len(sys.argv) > 5 else ""
+              open("/tmp/ui_state", "w").write(f"{pct}|{step_num}|{st}")
+              send_or_edit(render_card(pct, step_num, st, done=(pct == 100), extra=extra), kb=kb)
+          elif cmd == "fail":
+              st = sys.argv[2]
+              tail = html.escape((sys.argv[3] if len(sys.argv) > 3 else "")[-1500:])
+              text = (
+                  f"❌ <b>BUILD GAGAL</b>\n"
+                  f"━━━━━━━━━━━━━━━━━━\n"
+                  f"📦 <b>Project:</b> <code>{PROJECT}</code>\n"
+                  f"⚙️ <b>Mode:</b> {html.escape(MODE_LABEL)}\n"
+                  f"⏱ <b>Elapsed:</b> <code>{get_elapsed()}</code>\n"
+                  f"<b>Posisi:</b> {html.escape(st)}\n\n"
+                  f"<pre>{tail or 'Cek tombol log di bawah.'}</pre>"
+              )
+              send_or_edit(text, kb=kb)
+          EOF
+
+          python3 /tmp/tg_ui.py set 12 1 "Mengunduh & mengekstrak ZIP..."
+          nohup python3 /tmp/tg_ui.py daemon > /tmp/anim.log 2>&1 &
+          echo $! > /tmp/anim.pid
+
+      - name: Download & Extract ZIP from Telegram
+        id: extract
+        run: |
+          RESP=$(curl -s "https://api.telegram.org/bot${BOT_TOKEN}/getFile?file_id=${FILE_ID}")
+          FILE_PATH=$(echo "$RESP" | jq -r '.result.file_path // empty')
+
+          if [ -z "$FILE_PATH" ]; then
+            echo "Gagal mengambil file_path dari Telegram: $RESP" | tee -a /tmp/build.log
+            exit 1
+          fi
+
+          curl -sL "https://api.telegram.org/file/bot${BOT_TOKEN}/${FILE_PATH}" -o project.zip
+          mkdir -p src
+          unzip -q project.zip -d src
+
+          PUBSPEC=$(find src -maxdepth 4 -name "pubspec.yaml" | head -n 1)
+          if [ -z "$PUBSPEC" ]; then
+            echo "pubspec.yaml tidak ditemukan di dalam ZIP!" | tee -a /tmp/build.log
+            exit 1
+          fi
+
+          APP_DIR=$(dirname "$PUBSPEC")
+          APP_NAME=$(grep -E "^name:" "$PUBSPEC" | head -n1 | awk '{print $2}' | tr -d '\r"' || echo "flutter_app")
+          APP_VER=$(grep -E "^version:" "$PUBSPEC" | head -n1 | awk '{print $2}' | tr -d '\r"' || echo "1.0.0")
+
+          echo "app_dir=${APP_DIR}" >> "$GITHUB_OUTPUT"
+          echo "app_name=${APP_NAME}" >> "$GITHUB_OUTPUT"
+          echo "app_ver=${APP_VER}" >> "$GITHUB_OUTPUT"
+          echo "35|2|Menyiapkan Java 17 & Flutter SDK..." > /tmp/ui_state
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+          cache: true
+
+      - name: Resolve Dependencies
+        working-directory: ${{ steps.extract.outputs.app_dir }}
+        run: |
+          set -o pipefail
+          echo "55|3|Menjalankan flutter pub get..." > /tmp/ui_state
+          if [ ! -d "android" ]; then
+            flutter create . --platforms=android 2>&1 | tee -a /tmp/build.log
+          fi
+          flutter pub get 2>&1 | tee -a /tmp/build.log
+
+      - name: Build APK
+        id: build_apk
+        working-directory: ${{ steps.extract.outputs.app_dir }}
+        run: |
+          set -o pipefail
+          echo "75|4|Meng-compile APK (${BUILD_MODE})..." > /tmp/ui_state
+
+          if [ "$BUILD_MODE" = "debug" ]; then
+            flutter build apk --debug 2>&1 | tee -a /tmp/build.log
+            APK_FILE=$(find build/app/outputs/flutter-apk -name "*debug*.apk" | head -n 1)
+          elif [ "$BUILD_MODE" = "universal" ]; then
+            flutter build apk --release 2>&1 | tee -a /tmp/build.log
+            APK_FILE=$(find build/app/outputs/flutter-apk -name "app-release.apk" | head -n 1)
+          else
+            flutter build apk --release --split-per-abi 2>&1 | tee -a /tmp/build.log
+            APK_FILE=$(find build/app/outputs/flutter-apk -name "*arm64-v8a-release.apk" | head -n 1)
+          fi
+
+          if [ -z "$APK_FILE" ]; then
+            APK_FILE=$(find build/app/outputs/flutter-apk -name "*.apk" | head -n 1)
+          fi
+
+          if [ -z "$APK_FILE" ]; then
+            echo "File APK tidak ditemukan!" | tee -a /tmp/build.log
+            exit 1
+          fi
+
+          SIZE_BYTES=$(stat -c%s "$APK_FILE")
+          SIZE_HUMAN=$(numfmt --to=iec-i --suffix=B "$SIZE_BYTES")
+          OUT_NAME="${{ steps.extract.outputs.app_name }}-v${{ steps.extract.outputs.app_ver }}-${BUILD_MODE}.apk"
+          cp "$APK_FILE" "/tmp/${OUT_NAME}"
+
+          echo "apk_path=/tmp/${OUT_NAME}" >> "$GITHUB_OUTPUT"
+          echo "apk_name=${OUT_NAME}" >> "$GITHUB_OUTPUT"
+          echo "size_bytes=${SIZE_BYTES}" >> "$GITHUB_OUTPUT"
+          echo "size_human=${SIZE_HUMAN}" >> "$GITHUB_OUTPUT"
+
+      - name: Send APK to Telegram
+        if: success()
+        run: |
+          echo "92|5|Mengirim APK ke Telegram..." > /tmp/ui_state
+          curl -s -X POST "https://api.telegram.org/bot${BOT_TOKEN}/sendChatAction" \
+            -d chat_id="${CHAT_ID}" -d action="upload_document" > /dev/null
+
+          SIZE_BYTES="${{ steps.build_apk.outputs.size_bytes }}"
+          SIZE_HUMAN="${{ steps.build_apk.outputs.size_human }}"
+          APK_PATH="${{ steps.build_apk.outputs.apk_path }}"
+          APP_NAME="${{ steps.extract.outputs.app_name }}"
+          APP_VER="${{ steps.extract.outputs.app_ver }}"
+
+          touch /tmp/ui_stop
+          sleep 1
+
+          if [ "$SIZE_BYTES" -gt 51900000 ]; then
+            python3 /tmp/tg_ui.py fail "APK melebihi batas 50 MB Telegram" "Ukuran: ${SIZE_HUMAN}. Coba mode ARM64 (Ringan)."
+            exit 1
+          fi
+
+          END_TS=$(date +%s)
+          ELAPSED=$((END_TS - ${{ steps.init.outputs.start_ts }}))
+          DUR=$(printf "%02d:%02d" $((ELAPSED / 60)) $((ELAPSED % 60)))
+
+          CAPTION=$(printf "🎉 <b>BUILD SELESAI!</b>\n━━━━━━━━━━━━━━━━━━\n📱 <b>App:</b> <code>%s</code>\n🏷 <b>Versi:</b> <code>v%s</code>\n⚙️ <b>Mode:</b> <code>%s</code>\n💾 <b>Ukuran:</b> <code>%s</code>\n⏱ <b>Durasi:</b> <code>%s</code>\n\nTap file di atas untuk langsung install." "$APP_NAME" "$APP_VER" "$BUILD_MODE" "$SIZE_HUMAN" "$DUR")
+
+          # Kirim APK dengan efek animasi konfeti Telegram (5046509860389126442)
+          SEND_RES=$(curl -s -X POST "https://api.telegram.org/bot${BOT_TOKEN}/sendDocument" \
+            -F chat_id="${CHAT_ID}" \
+            -F document="@${APK_PATH}" \
+            -F parse_mode="HTML" \
+            -F message_effect_id="5046509860389126442" \
+            -F caption="${CAPTION}")
+
+          if ! echo "$SEND_RES" | jq -e '.ok == true' > /dev/null 2>&1; then
+            curl -s -X POST "https://api.telegram.org/bot${BOT_TOKEN}/sendDocument" \
+              -F chat_id="${CHAT_ID}" \
+              -F document="@${APK_PATH}" \
+              -F parse_mode="HTML" \
+              -F caption="${CAPTION}" > /dev/null
+          fi
+
+          python3 /tmp/tg_ui.py set 100 5 "Selesai! APK sudah mendarat 🎉" "💾 <b>Ukuran:</b> <code>${SIZE_HUMAN}</code> • ⏱ <b>Durasi:</b> <code>${DUR}</code>"
+
+      - name: Notify Failure
+        if: failure()
+        run: |
+          touch /tmp/ui_stop
+          sleep 1
+          LOG_TAIL=$(tail -n 22 /tmp/build.log 2>/dev/null || echo "Cek tombol log di bawah.")
+          python3 /tmp/tg_ui.py fail "Gagal saat proses build" "$LOG_TAIL"
